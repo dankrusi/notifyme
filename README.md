@@ -55,6 +55,23 @@ env var `NOTIFYME_<KEY>`.
 | `SMTP_FROM`, `SMTP_FROM_NAME` | from defaults to the username |
 | `POPUP_ALWAYS` | `true` to also show a desktop popup for every email/telegram send |
 
+## Agents Instructions
+
+```
+## Notifications
+When the user says "notify me"/"ping me"/"let me know" (e.g. "notify me when done"), run `notifyme telegram "short result"` at the end of the task , e.g. "notify me when done" means send a short summary when the task is finished.
+
+For "email me", run `notifyme email "message" [--subject "..."]`; for "popup", run `notifyme popup "message"`. Use `--to` for someone else.
+
+Examples:
+- "notify me" / "ping me" / "let me know" (no channel named): `notifyme telegram "message"`
+- "email me": `notifyme email "message" [--subject "..."]`
+- "popup" / "desktop notification": `notifyme popup "message" [--subject "title"]`
+- Someone else: add `--to` (email address or Telegram chat id).
+
+For long-running tasks (>10min), do a notification anyways. If there are blocking issues or unanswered questions that are forgotten, also send a notification.
+```
+
 ## License
 
 BSD 3-Clause, see [LICENSE](LICENSE).
