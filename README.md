@@ -1,125 +1,182 @@
-# notifyme
+# NotifyMe
 
-Tiny CLI for LLM agents (and humans) to send a notification by Telegram, email or desktop popup.
+**Get a ping when something finishes. Send yourself a file. Ask a question and get the answer back in your terminal.**
 
-```
-notifyme telegram "Build finished"            # to your phone
-notifyme telegram --ask "Ship this build?"    # wait up to 60 minutes for a reply
-notifyme telegram "Screenshot" --attach "artifacts/build preview.png"
-notifyme email "Report ready" --subject "CI"  # to your inbox
-notifyme email "Report ready" --attach report.pdf --attach results.csv
-notifyme email "Hi" --to someone@example.com  # to others (comma-separate for several)
-notifyme popup "Tests pass"                   # desktop notification on this machine
-echo "long output" | notifyme telegram        # message from stdin
-notifyme install                              # credentials, PATH, agent skills
+NotifyMe is a small command-line tool for Windows, macOS, and Linux. Use Telegram to reach your phone, email to send a report, or a desktop popup when you're at your computer. It runs locally, with no NotifyMe account or server to set up.
+
+```sh
+notifyme popup "The download is finished."
+notifyme telegram "Here's the screenshot" --attach "booking confirmation.png"
+notifyme telegram --ask "Which photo should I print, beach or mountains?"
 ```
 
-One-way notifications print `sent` and exit 0 on success. Errors go to stderr
-with exit 1.
+[Quick start](#quick-start) · [Set up a channel](#set-up-a-channel) · [Everyday examples](#everyday-examples) · [Scripting](#scripting) · [Configuration](#configuration)
 
-Use `--attach FILE` once per local file with Telegram or email. Quote paths with
-spaces. You can omit the message to send just the attachments. Telegram attempts
-to show `.jpg`, `.jpeg`, `.png`, and `.webp` files inline as photos, using the
-extension regardless of case. Other files and images that exceed Telegram's
-[photo limits](https://core.telegram.org/bots/api#sendphoto) are sent as
-downloadable documents. A short message appears as the first file's caption.
-A longer message is sent separately. Email sends all attachments in one message.
+## Quick start
 
-`popup` uses the OS notifier: a toast on Windows, Notification Center on macOS
-(`osascript`), `notify-send` on Linux (install `libnotify-bin` if missing).
+1. Install Rust, which includes Cargo, the tool used to build NotifyMe. On Windows, follow the installer's prompts for the C++ build tools if needed. [Rust installation guide](https://rust-lang.org/tools/install/)
+2. Clone this repo and run the setup wizard in a terminal. If you don't have Git, use **Code → Download ZIP** on GitHub, extract the folder, and run the last command from inside it.
 
-## Ask a question on Telegram
+   ```sh
+   git clone https://github.com/dankrusi/notifyme.git
+   cd notifyme
+   cargo run --release --locked -- install
+   ```
 
-```
-notifyme telegram --ask "Which build should I deploy?"
-notifyme telegram --ask "Which build should I deploy?" --timeout 90
-```
+3. For the quickest first run, skip Telegram and email and accept the offer to add `notifyme` to your PATH. Open a new terminal and try this:
 
-In Telegram, reply directly to the bot's question with text. The command prints
-only the reply to stdout and exits 0, so scripts can capture the answer. It
-waits for 60 minutes after sending unless you set `--timeout SECONDS`.
-If no matching reply arrives, it prints an error to stderr and exits 1.
+   ```sh
+   notifyme popup "NotifyMe is ready!"
+   ```
 
-Question mode uses one private chat or group, selected with `--to CHAT_ID` or
-`TELEGRAM_TO`. In a group, any member who can reply can answer. Optional
-attachments are sent separately before the question.
+The popup needs no login. You can run `notifyme install` later to add Telegram or email. The wizard keeps settings you've already entered.
 
-Use a bot that receives message updates and has no webhook. Run one
-`--ask` at a time per bot, and don't run it alongside another application
-that polls that bot. Telegram's update queue is shared across the bot's chats.
+## Set up a channel
 
-## Install
+### Desktop popup
 
-Works on Windows, macOS and Linux:
+Use a popup when you just need a heads-up on the computer you're using.
 
-```
-cargo run --release -- install
+```sh
+notifyme popup "The file export finished." --subject "All done"
 ```
 
-`install` asks only for missing settings, finds your Telegram chat id automatically
-(just message your bot when prompted), and offers to copy itself to `~/.notifyme/bin`
-and put that on your PATH (user PATH on Windows; your shell profile on macOS/Linux:
-`.zshrc`, `.bashrc`, `.bash_profile`, `.profile`, or a fish `conf.d` file). If
-`notifyme` is already on PATH (e.g. via `cargo install --path .`) that step is skipped.
+NotifyMe uses a Windows toast, macOS Notification Center, or `notify-send` on Linux. On a Linux desktop without `notify-send`, install your distribution's notification tool. On Debian and Ubuntu it's typically in `libnotify-bin`.
 
-It then installs the agent instructions for any detected agents:
+### Telegram
 
-- Claude Code: `~/.claude/skills/notifyme/SKILL.md`
-- Codex: `~/.codex/skills/notifyme/SKILL.md`
-- Gemini CLI: block in `~/.gemini/GEMINI.md`
+Use Telegram when you're away from your computer or want a message you can reply to.
 
-For anything else, paste [AGENTS.md](AGENTS.md) into its instructions. Then you can just
-say "notify me when done" (Telegram), "send me the screenshot on Telegram",
-or "email me the report as an attachment".
+1. In Telegram, open **@BotFather**, send `/newbot`, and follow the prompts. Keep the bot token private. [Official Telegram bot setup guide](https://core.telegram.org/bots/tutorial)
+2. Run `notifyme install`, choose Telegram, and paste the token when asked.
+3. When NotifyMe asks you to message your bot, open the chat with **your new bot**, tap **Start** or send it a message, then press Enter in your terminal. NotifyMe uses that chat as the default destination.
 
-For global defaults, use `~/.codex/AGENTS.md` for Codex and
-`~/.claude/CLAUDE.md` for Claude Code.
-
-## Config
-
-`~/.notifyme/config`, one `KEY=value` per line (or the file in `NOTIFYME_CONFIG`). Any key can be overridden by an
-env var `NOTIFYME_<KEY>`.
-
-| Key | |
-|---|---|
-| `TELEGRAM_BOT_API_KEY` | bot token from @BotFather |
-| `TELEGRAM_TO` | default chat id (bots can't message phone numbers) |
-| `EMAIL_TO` | default recipient(s) |
-| `SMTP_HOST`, `SMTP_PORT` | port defaults to 465 |
-| `SMTP_SECURITY` | `tls` (default on 465), `starttls` (default otherwise), `none` |
-| `SMTP_USERNAME`, `SMTP_PASSWORD` | |
-| `SMTP_FROM`, `SMTP_FROM_NAME` | from defaults to the username |
-| `POPUP_ALWAYS` | `true` to also show a desktop popup for every email/telegram send |
-
-## Agent instructions
-
+```sh
+notifyme telegram "Hello from my computer!"
 ```
-## Notifications
-When the user says "notify me"/"ping me"/"let me know" (e.g. "notify me when done"), run `notifyme telegram "short result"` at the end of the task , e.g. "notify me when done" means send a short summary when the task is finished.
 
-For "email me", run `notifyme email "message" [--subject "..."]`; for "popup", run `notifyme popup "message"`. Use `--to` for someone else.
+### Email
 
-To send an image or other local file with Telegram or email, add
-`--attach "path/to/file"` once per file. Telegram shows supported JPG, PNG, and
-WebP attachments inline and sends other files as downloads.
+Use email for a report you want to keep or share. Run `notifyme install`, choose email, and enter the outgoing mail (SMTP) settings from your email provider. You'll need the server, port, login or app password if required, and the address that should receive messages by default.
 
-When the user asks you to ask them a question on Telegram and wait for an answer,
-use `notifyme telegram --ask "question"`. Wait for the direct text reply on stdout
-before continuing. The default wait is 60 minutes. Use `--timeout SECONDS` to
-override it, and don't treat a timeout as an answer.
+```sh
+notifyme email "This is my first NotifyMe email." --subject "Hello from my computer"
+```
 
-Examples:
-- "notify me" / "ping me" / "let me know" (no channel named): `notifyme telegram "message"`
-- "ask me on Telegram": `notifyme telegram --ask "Which build should I deploy?"`
-- "email me": `notifyme email "message" [--subject "..."]`
-- "send me the screenshot on Telegram": `notifyme telegram "Screenshot" --attach "path/to/screenshot.png"`
-- "email me the report": `notifyme email "Report ready" --attach "path/to/report.pdf"`
-- "popup" / "desktop notification": `notifyme popup "message" [--subject "title"]`
-- Someone else: add `--to` (email address or Telegram chat id).
+## Everyday examples
 
-For long-running tasks (>10min), do a notification anyways. If there are blocking issues or unanswered questions that are forgotten, also send a notification.
+### Send a screenshot to your phone
+
+```sh
+notifyme telegram "Here's the booking screenshot" --attach "booking confirmation.png"
+```
+
+Quote filenames with spaces. NotifyMe tries to show JPG, JPEG, PNG, and WebP files inline, based on the file extension, regardless of case. Other files, or images that exceed Telegram's photo limits, arrive as downloads. [Telegram photo limits](https://core.telegram.org/bots/api#sendphoto)
+
+### Email a few files together
+
+```sh
+notifyme email "Here are the November receipts." --subject "November expenses" --attach "receipts.pdf" --attach "expenses.csv"
+```
+
+Repeat `--attach` once per file. Email includes them all in one message. Telegram sends them separately, with a short message as the first file's caption. To send only a file, leave out the message:
+
+```sh
+notifyme telegram --attach "dinner recipe.pdf"
+```
+
+### Send to someone other than yourself
+
+```sh
+notifyme email "Here's the shared grocery list." --to "alex@example.com,sam@example.com" --attach "groceries.txt"
+```
+
+`--to` overrides your default destination. For email, give one address or a comma-separated list. For Telegram, give a chat ID the bot can access, not a phone number.
+
+### Ask a question and wait for a reply
+
+```sh
+notifyme telegram --ask "Which photo should I print, beach or mountains?" --timeout 300
+```
+
+In Telegram, **reply directly to the question** with text. If you reply `mountains`, the command prints `mountains` and exits. The command above waits five minutes. Without `--timeout`, it waits **60 minutes**. Timeout values are in seconds.
+
+Question mode works in one private chat or group. In a group, any member who can reply can answer. Attachments sent with `--ask` appear before the question. Use a bot without a webhook, and run only one question at a time per bot. Other apps that poll the same bot can consume its replies. [How Telegram delivers bot updates](https://core.telegram.org/bots/api#getting-updates)
+
+## Scripting
+
+### Tell me when a backup finishes
+
+In Bash or Zsh, use `&&` so the ping only goes out if the backup succeeds.
+
+```bash
+tar -czf photos-backup.tar.gz photos && notifyme telegram "The photo backup finished."
+```
+
+To send a text file as the message instead of an attachment, pipe it into NotifyMe. For example, in PowerShell:
+
+```powershell
+Get-Content -Raw "backup-summary.txt" | notifyme email --subject "Backup summary"
+```
+
+### Use an answer in a PowerShell script
+
+```powershell
+$reply = notifyme telegram --ask "Which folder should I back up next?" --timeout 300
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "No Telegram reply received. Check the NotifyMe error above."
+    exit 1
+}
+Write-Output "Folder requested: $reply"
+```
+
+One-way notifications print `sent` on success. Question mode prints only the reply to stdout, with progress and errors on stderr. Timeouts and other errors exit with code `1`.
+
+## Use with coding agents
+
+The setup wizard offers to install instructions for Claude Code, Codex, and Gemini CLI if it detects them. For another agent, point it at the [NotifyMe instructions](AGENTS.md) and make sure it can run the installed executable.
+
+Try asking your agent:
+
+- “Notify me on Telegram when the backup is finished.”
+- “Email me the report as a PDF attachment.”
+- “Use NotifyMe's `telegram --ask` to ask which version I want. Wait for my reply before continuing.”
+
+The same commands work without an agent.
+
+## Configuration
+
+Run `notifyme config` to print the path to your settings. The default is `~/.notifyme/config`, with one `KEY=value` per line. Use the setup wizard to write this file, or edit it directly. Keep it out of version control because it can contain credentials.
+
+| Setting | What it controls |
+| --- | --- |
+| `TELEGRAM_BOT_API_KEY` | Your bot token from BotFather. |
+| `TELEGRAM_TO` | Default Telegram chat ID. |
+| `EMAIL_TO` | Default email recipient or comma-separated list. |
+| `SMTP_HOST`, `SMTP_PORT` | Your outgoing mail server and port. The default port is `465`. |
+| `SMTP_SECURITY` | `tls` (default on port 465), `starttls` (default otherwise), or `none`. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | Mail server credentials, if required. |
+| `SMTP_FROM`, `SMTP_FROM_NAME` | Sender address and optional display name. The address defaults to the SMTP username. |
+| `POPUP_ALWAYS` | Set to `true` to also show a local popup when sending Telegram messages or email. |
+
+For scripts or CI, set `NOTIFYME_CONFIG` to use another config file. Environment variables prefixed with `NOTIFYME_` override individual settings. For example, `NOTIFYME_EMAIL_TO` overrides `EMAIL_TO`.
+
+## Troubleshooting
+
+- **`notifyme` isn't recognized.** Open a new terminal after accepting the PATH setup. You can also run commands from the source folder with `cargo run --release --locked --`, for example `cargo run --release --locked -- popup "It works"`.
+- **Telegram setup can't find my chat.** Send a message to the new bot, not BotFather, before pressing Enter in the wizard. Then try a one-way Telegram message before using `--ask`.
+- **Telegram got the question but the command is still waiting.** Use Telegram's **Reply** action on the question itself and send text. A new standalone message won't count as the answer.
+- **Email sign-in fails.** Check your provider's SMTP port and encryption settings, and use an app password or SMTP credential if your provider requires one.
+
+Run `notifyme --help` for the full command list.
+
+## Build and test
+
+```sh
+cargo build --release --locked
+cargo test --release --locked
 ```
 
 ## License
 
-BSD 3-Clause, see [LICENSE](LICENSE).
+[BSD 3-Clause](LICENSE)
