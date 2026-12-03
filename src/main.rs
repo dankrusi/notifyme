@@ -4,22 +4,29 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use lettre::message::{Mailbox, header::ContentType};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
-use serde_json::{Value, json};
+
+mod telegram;
 
 const USAGE: &str = "\
 notifyme - send a notification by email, Telegram or desktop popup
 
-  notifyme email \"message\" [--subject S] [--to a@b.com,c@d.com]
-  notifyme telegram \"message\" [--to CHAT_ID]
+  notifyme email [\"message\"] [--subject S] [--to a@b.com,c@d.com] [--attach FILE]...
+  notifyme telegram [\"message\"] [--to CHAT_ID] [--attach FILE]...
+  notifyme telegram --ask \"question\" [--timeout SECONDS] [--to CHAT_ID] [--attach FILE]...
   notifyme popup \"message\" [--subject TITLE]
   notifyme install    set up credentials, PATH and agent skills
   notifyme config     print the config file path
 
-The message may also be piped via stdin. Without --to it goes to the configured default.";
+The message may also be piped via stdin. Email and Telegram can send files without a message.
+Without --to the notification goes to the configured default.
+With --ask, reply directly to the Telegram question. The reply is printed to stdout.
+--timeout sets how many seconds to wait for a reply (default: 3600, or 60 minutes).";
+
+const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 const SKILL_MD: &str = include_str!("../skill/SKILL.md");
 const AGENTS_MD: &str = include_str!("../AGENTS.md");
@@ -53,12 +60,21 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let args = Args::parse(std::env::args().skip(1))?;
+    if !args.attachments.is_empty() && !matches!(args.cmd.as_str(), "email" | "telegram" | "help") {
+        return Err("--attach is only supported with email and telegram".into());
+    }
     let mut cfg = Config::load()?;
     match args.cmd.as_str() {
         "email" | "telegram" | "popup" => {
             let msg = args.message()?;
-            send(&cfg, &args.cmd, &msg, &args.to, args.subject.as_deref())?;
-            println!("sent");
+            let files = args.attachments.iter().map(|path| AttachedFile::read(path)).collect::<Result<Vec<_>>>()?;
+            if let Some(timeout) = args.question_timeout {
+                let reply = telegram::ask(&cfg, &msg, &args.to, args.subject.as_deref(), &files, timeout)?;
+                println!("{reply}");
+            } else {
+                send(&cfg, &args.cmd, &msg, &args.to, args.subject.as_deref(), &files)?;
+                println!("sent");
+            }
             Ok(())
         }
         "install" => install(&mut cfg),
@@ -74,19 +90,26 @@ fn run() -> Result<()> {
     }
 }
 
-fn send(cfg: &Config, channel: &str, msg: &str, to: &[String], subject: Option<&str>) -> Result<()> {
+fn send(cfg: &Config, channel: &str, msg: &str, to: &[String], subject: Option<&str>, files: &[AttachedFile]) -> Result<()> {
     match channel {
-        "email" => send_email(cfg, msg, to, subject)?,
-        "telegram" => send_telegram(cfg, msg, to)?,
+        "email" => send_email(cfg, msg, to, subject, files)?,
+        "telegram" => telegram::send(cfg, msg, to, files)?,
         _ => return send_popup(msg, subject),
     }
-    // POPUP_ALWAYS also shows every email/telegram notification on this machine (best effort).
-    if cfg.get("POPUP_ALWAYS").is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on")) {
-        if let Err(e) = send_popup(msg, subject) {
-            eprintln!("notifyme: {e}");
-        }
-    }
+    mirror_popup(cfg, message_or_filename(msg, files), subject);
     Ok(())
+}
+
+fn mirror_popup(cfg: &Config, msg: &str, subject: Option<&str>) {
+    // POPUP_ALWAYS also shows every email/telegram notification on this machine (best effort).
+    let enabled = cfg.get("POPUP_ALWAYS")
+        .is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if !enabled {
+        return;
+    }
+    if let Err(e) = send_popup(msg, subject) {
+        eprintln!("notifyme: {e}");
+    }
 }
 
 // ---------- args ----------
@@ -96,11 +119,22 @@ struct Args {
     words: Vec<String>,
     to: Vec<String>,
     subject: Option<String>,
+    attachments: Vec<PathBuf>,
+    question_timeout: Option<Duration>,
 }
 
 impl Args {
     fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
-        let mut a = Args { cmd: String::new(), words: vec![], to: vec![], subject: None };
+        let mut a = Args {
+            cmd: String::new(),
+            words: vec![],
+            to: vec![],
+            subject: None,
+            attachments: vec![],
+            question_timeout: None,
+        };
+        let mut ask = false;
+        let mut timeout = None;
         while let Some(arg) = it.next() {
             let (flag, inline) = match arg.split_once('=') {
                 Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
@@ -110,10 +144,32 @@ impl Args {
             match flag.as_str() {
                 "--to" | "-t" => a.to.extend(split_list(&value("--to")?)),
                 "--subject" | "-s" => a.subject = Some(value("--subject")?),
+                "--attach" => a.attachments.push(value("--attach")?.into()),
+                "--ask" if inline.is_some() => {
+                    return Err("--ask is a flag. Pass the question as the message.".into());
+                }
+                "--ask" => ask = true,
+                "--timeout" => {
+                    let secs = value("--timeout")?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&secs| secs > 0)
+                        .ok_or("--timeout must be a positive number of seconds")?;
+                    timeout = Some(Duration::from_secs(secs));
+                }
                 "-h" | "--help" => a.cmd = "help".into(),
                 _ if a.cmd.is_empty() => a.cmd = arg,
                 _ => a.words.push(arg),
             }
+        }
+        if a.cmd != "help" {
+            if (ask || timeout.is_some()) && a.cmd != "telegram" {
+                return Err("--ask and --timeout are only supported with telegram".into());
+            }
+            if timeout.is_some() && !ask {
+                return Err("--timeout requires --ask".into());
+            }
+            a.question_timeout = ask.then(|| timeout.unwrap_or(DEFAULT_REPLY_TIMEOUT));
         }
         Ok(a)
     }
@@ -127,6 +183,12 @@ impl Args {
         }
         let msg = msg.trim().to_string();
         if msg.is_empty() || msg == "-" {
+            if self.question_timeout.is_some() {
+                return Err("no Telegram question given".into());
+            }
+            if !self.attachments.is_empty() {
+                return Ok(String::new());
+            }
             return Err(format!("no message given\n\n{USAGE}"));
         }
         Ok(msg)
@@ -135,6 +197,33 @@ impl Args {
 
 fn split_list(s: &str) -> Vec<String> {
     s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+struct AttachedFile {
+    name: String,
+    bytes: Vec<u8>,
+    media_type: mime_guess::Mime,
+}
+
+impl AttachedFile {
+    fn read(path: &Path) -> Result<Self> {
+        let error = |e: io::Error| format!("cannot read attachment {}: {e}", path.display());
+        if !path.metadata().map_err(error)?.is_file() {
+            return Err(format!("attachment {} is not a regular file", path.display()));
+        }
+        let name = path.file_name().ok_or_else(|| format!("attachment {} has no filename", path.display()))?;
+        let bytes = std::fs::read(path).map_err(error)?;
+        let media_type = mime_guess::from_path(path).first_or_octet_stream();
+        Ok(Self { name: name.to_string_lossy().into_owned(), bytes, media_type })
+    }
+}
+
+fn message_or_filename<'a>(msg: &'a str, files: &'a [AttachedFile]) -> &'a str {
+    if msg.is_empty() {
+        files.first().map_or(msg, |file| file.name.as_str())
+    } else {
+        msg
+    }
 }
 
 // ---------- config ----------
@@ -209,7 +298,7 @@ impl Config {
 
 // ---------- email ----------
 
-fn send_email(cfg: &Config, msg: &str, to: &[String], subject: Option<&str>) -> Result<()> {
+fn send_email(cfg: &Config, msg: &str, to: &[String], subject: Option<&str>, files: &[AttachedFile]) -> Result<()> {
     let host = cfg.need("SMTP_HOST")?;
     let port: u16 = match cfg.get("SMTP_PORT") {
         Some(p) => p.parse().map_err(|_| format!("invalid SMTP_PORT '{p}'"))?,
@@ -223,16 +312,24 @@ fn send_email(cfg: &Config, msg: &str, to: &[String], subject: Option<&str>) -> 
         None => from_addr,
     };
     let recipients = if to.is_empty() { split_list(&cfg.need("EMAIL_TO")?) } else { to.to_vec() };
-    let subject = subject.map(String::from).unwrap_or_else(|| default_subject(msg));
+    let subject = subject.map(String::from).unwrap_or_else(|| default_subject(message_or_filename(msg, files)));
 
     let mut builder = Message::builder()
         .from(from.parse::<Mailbox>().map_err(|e| format!("invalid from address '{from}': {e}"))?)
-        .subject(subject)
-        .header(ContentType::TEXT_PLAIN);
+        .subject(subject);
     for r in &recipients {
         builder = builder.to(r.parse::<Mailbox>().map_err(|e| format!("invalid address '{r}': {e}"))?);
     }
-    let email = builder.body(msg.to_string()).map_err(|e| e.to_string())?;
+    let email = if files.is_empty() {
+        builder.header(ContentType::TEXT_PLAIN).body(msg.to_string())
+    } else {
+        let mut body = MultiPart::mixed().singlepart(SinglePart::plain(msg.to_string()));
+        for file in files {
+            let content_type = ContentType::parse(file.media_type.as_ref()).map_err(|e| e.to_string())?;
+            body = body.singlepart(Attachment::new(file.name.clone()).body(file.bytes.clone(), content_type));
+        }
+        builder.multipart(body)
+    }.map_err(|e| e.to_string())?;
 
     let tls = || TlsParameters::new(host.clone()).map_err(|e| e.to_string());
     let mut transport = SmtpTransport::builder_dangerous(&host).port(port).timeout(Some(Duration::from_secs(30)));
@@ -252,41 +349,6 @@ fn send_email(cfg: &Config, msg: &str, to: &[String], subject: Option<&str>) -> 
 fn default_subject(msg: &str) -> String {
     let line = msg.lines().next().unwrap_or("").trim();
     if line.chars().count() > 78 { format!("{}...", line.chars().take(75).collect::<String>()) } else { line.to_string() }
-}
-
-// ---------- telegram ----------
-
-fn telegram(token: &str, method: &str, body: Value) -> Result<Value> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into();
-    let mut resp = agent
-        .post(&format!("https://api.telegram.org/bot{token}/{method}"))
-        .header("Content-Type", "application/json")
-        .send(body.to_string())
-        .map_err(|e| format!("telegram request failed: {e}"))?;
-    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_str(&text).map_err(|_| format!("telegram: unexpected response: {text}"))?;
-    if v["ok"].as_bool() != Some(true) {
-        return Err(format!("telegram: {}", v["description"].as_str().unwrap_or(&text)));
-    }
-    Ok(v["result"].clone())
-}
-
-fn send_telegram(cfg: &Config, msg: &str, to: &[String]) -> Result<()> {
-    let token = cfg.need("TELEGRAM_BOT_API_KEY")?;
-    let chats = if to.is_empty() { split_list(&cfg.need("TELEGRAM_TO")?) } else { to.to_vec() };
-    // Telegram caps messages at 4096 chars.
-    let chars: Vec<char> = msg.chars().collect();
-    for chat in &chats {
-        for part in chars.chunks(4000) {
-            let text: String = part.iter().collect();
-            telegram(&token, "sendMessage", json!({ "chat_id": chat, "text": text }))?;
-        }
-    }
-    Ok(())
 }
 
 // ---------- popup ----------
@@ -382,7 +444,7 @@ fn install(cfg: &mut Config) -> Result<()> {
         fill(cfg, "TELEGRAM_BOT_API_KEY", "Bot token (create a bot with @BotFather)", None);
         cfg.save()?;
         if cfg.get("TELEGRAM_TO").is_none() {
-            match detect_chat(&cfg.need("TELEGRAM_BOT_API_KEY")?) {
+            match telegram::detect_chat(&cfg.need("TELEGRAM_BOT_API_KEY")?) {
                 Ok(chat) => cfg.set("TELEGRAM_TO", &chat),
                 Err(e) => println!("  {e}"),
             }
@@ -398,7 +460,7 @@ fn install(cfg: &mut Config) -> Result<()> {
 
     for (cmd, ready) in [("email", email_ready(cfg)), ("telegram", tg_ready(cfg)), ("popup", true)] {
         if ready && ask_yn(&format!("Send a test {cmd}?"), true) {
-            let r = send(cfg, cmd, "notifyme is set up", &[], None);
+            let r = send(cfg, cmd, "notifyme is set up", &[], None, &[]);
             println!("  {}", r.map(|_| "sent".to_string()).unwrap_or_else(|e| e));
         }
     }
@@ -409,30 +471,6 @@ fn install(cfg: &mut Config) -> Result<()> {
     println!("\nFor other agents, add this to their AGENTS.md:\n\n{AGENTS_MD}");
     println!("Done. Edit {} to change settings.", cfg.path.display());
     Ok(())
-}
-
-fn detect_chat(token: &str) -> Result<String> {
-    let me = telegram(token, "getMe", json!({}))?;
-    let bot = me["username"].as_str().unwrap_or("your bot");
-    loop {
-        let a = ask(&format!("  Send any message to @{bot} in Telegram, then press Enter (or type a chat id): "));
-        if !a.is_empty() {
-            return Ok(a);
-        }
-        let updates = telegram(token, "getUpdates", json!({}))?;
-        let chat = updates.as_array().into_iter().flatten().rev().find_map(|u| {
-            let c = u.get("message").or_else(|| u.get("channel_post")).or_else(|| u.get("my_chat_member"))?.get("chat")?;
-            let name = c["title"].as_str().or(c["first_name"].as_str()).unwrap_or("?").to_string();
-            Some((c["id"].to_string(), name))
-        });
-        match chat {
-            Some((id, name)) => {
-                println!("  Found chat '{name}' ({id})");
-                return Ok(id);
-            }
-            None => println!("  No messages found yet."),
-        }
-    }
 }
 
 fn exe_name() -> String {
@@ -568,4 +606,40 @@ fn install_skills() -> Result<()> {
         println!("  wrote {}", file.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args> {
+        Args::parse(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn parses_question_mode_and_timeout() {
+        let normal = parse(&["telegram", "status"]).unwrap();
+        assert_eq!(normal.question_timeout, None);
+
+        let question = parse(&["telegram", "--ask", "Ready?"]).unwrap();
+        assert_eq!(question.question_timeout, Some(Duration::from_secs(3600)));
+        assert_eq!(question.message().unwrap(), "Ready?");
+
+        let custom = parse(&["telegram", "Ready?", "--ask", "--timeout=90"]).unwrap();
+        assert_eq!(custom.question_timeout, Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn rejects_invalid_question_flags() {
+        for (args, reason) in [
+            (&["email", "--ask"][..], "only supported with telegram"),
+            (&["telegram", "--timeout", "90"], "requires --ask"),
+            (&["telegram", "--ask", "--timeout", "0"], "positive number of seconds"),
+            (&["telegram", "--ask", "--timeout", "-1"], "positive number of seconds"),
+            (&["telegram", "--ask", "--timeout"], "needs a value"),
+            (&["telegram", "--ask=Ready?"], "Pass the question as the message"),
+        ] {
+            assert!(matches!(parse(args), Err(error) if error.contains(reason)), "{args:?}");
+        }
+    }
 }

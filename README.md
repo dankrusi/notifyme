@@ -4,17 +4,49 @@ Tiny CLI for LLM agents (and humans) to send a notification by Telegram, email o
 
 ```
 notifyme telegram "Build finished"            # to your phone
+notifyme telegram --ask "Ship this build?"    # wait up to 60 minutes for a reply
+notifyme telegram "Screenshot" --attach "artifacts/build preview.png"
 notifyme email "Report ready" --subject "CI"  # to your inbox
+notifyme email "Report ready" --attach report.pdf --attach results.csv
 notifyme email "Hi" --to someone@example.com  # to others (comma-separate for several)
 notifyme popup "Tests pass"                   # desktop notification on this machine
 echo "long output" | notifyme telegram        # message from stdin
 notifyme install                              # credentials, PATH, agent skills
 ```
 
-Prints `sent` and exits 0 on success; errors go to stderr with exit 1.
+One-way notifications print `sent` and exit 0 on success. Errors go to stderr
+with exit 1.
+
+Use `--attach FILE` once per local file with Telegram or email. Quote paths with
+spaces. You can omit the message to send just the attachments. Telegram attempts
+to show `.jpg`, `.jpeg`, `.png`, and `.webp` files inline as photos, using the
+extension regardless of case. Other files and images that exceed Telegram's
+[photo limits](https://core.telegram.org/bots/api#sendphoto) are sent as
+downloadable documents. A short message appears as the first file's caption.
+A longer message is sent separately. Email sends all attachments in one message.
 
 `popup` uses the OS notifier: a toast on Windows, Notification Center on macOS
 (`osascript`), `notify-send` on Linux (install `libnotify-bin` if missing).
+
+## Ask a question on Telegram
+
+```
+notifyme telegram --ask "Which build should I deploy?"
+notifyme telegram --ask "Which build should I deploy?" --timeout 90
+```
+
+In Telegram, reply directly to the bot's question with text. The command prints
+only the reply to stdout and exits 0, so scripts can capture the answer. It
+waits for 60 minutes after sending unless you set `--timeout SECONDS`.
+If no matching reply arrives, it prints an error to stderr and exits 1.
+
+Question mode uses one private chat or group, selected with `--to CHAT_ID` or
+`TELEGRAM_TO`. In a group, any member who can reply can answer. Optional
+attachments are sent separately before the question.
+
+Use a bot that receives message updates and has no webhook. Run one
+`--ask` at a time per bot, and don't run it alongside another application
+that polls that bot. Telegram's update queue is shared across the bot's chats.
 
 ## Install
 
@@ -37,7 +69,11 @@ It then installs the agent instructions for any detected agents:
 - Gemini CLI: block in `~/.gemini/GEMINI.md`
 
 For anything else, paste [AGENTS.md](AGENTS.md) into its instructions. Then you can just
-say "notify me when done" (Telegram) or "email me the summary" (email).
+say "notify me when done" (Telegram), "send me the screenshot on Telegram",
+or "email me the report as an attachment".
+
+For global defaults, use `~/.codex/AGENTS.md` for Codex and
+`~/.claude/CLAUDE.md` for Claude Code.
 
 ## Config
 
@@ -55,7 +91,7 @@ env var `NOTIFYME_<KEY>`.
 | `SMTP_FROM`, `SMTP_FROM_NAME` | from defaults to the username |
 | `POPUP_ALWAYS` | `true` to also show a desktop popup for every email/telegram send |
 
-## Agents Instructions
+## Agent instructions
 
 ```
 ## Notifications
@@ -63,9 +99,21 @@ When the user says "notify me"/"ping me"/"let me know" (e.g. "notify me when don
 
 For "email me", run `notifyme email "message" [--subject "..."]`; for "popup", run `notifyme popup "message"`. Use `--to` for someone else.
 
+To send an image or other local file with Telegram or email, add
+`--attach "path/to/file"` once per file. Telegram shows supported JPG, PNG, and
+WebP attachments inline and sends other files as downloads.
+
+When the user asks you to ask them a question on Telegram and wait for an answer,
+use `notifyme telegram --ask "question"`. Wait for the direct text reply on stdout
+before continuing. The default wait is 60 minutes. Use `--timeout SECONDS` to
+override it, and don't treat a timeout as an answer.
+
 Examples:
 - "notify me" / "ping me" / "let me know" (no channel named): `notifyme telegram "message"`
+- "ask me on Telegram": `notifyme telegram --ask "Which build should I deploy?"`
 - "email me": `notifyme email "message" [--subject "..."]`
+- "send me the screenshot on Telegram": `notifyme telegram "Screenshot" --attach "path/to/screenshot.png"`
+- "email me the report": `notifyme email "Report ready" --attach "path/to/report.pdf"`
 - "popup" / "desktop notification": `notifyme popup "message" [--subject "title"]`
 - Someone else: add `--to` (email address or Telegram chat id).
 
