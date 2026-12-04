@@ -14,15 +14,17 @@ mod telegram;
 const USAGE: &str = "\
 notifyme - send a notification by email, Telegram or desktop popup
 
-  notifyme email [\"message\"] [--subject S] [--to a@b.com,c@d.com] [--attach FILE]...
-  notifyme telegram [\"message\"] [--to CHAT_ID] [--attach FILE]...
-  notifyme telegram --ask \"question\" [--timeout SECONDS] [--to CHAT_ID] [--attach FILE]...
-  notifyme popup \"message\" [--subject TITLE]
+  notifyme email [\"message\"] [--thread NAME] [--subject S] [--to a@b.com,c@d.com] [--attach FILE]...
+  notifyme telegram [\"message\"] [--thread NAME] [--to CHAT_ID] [--attach FILE]...
+  notifyme telegram --ask \"question\" [--thread NAME] [--timeout SECONDS] [--to CHAT_ID] [--attach FILE]...
+  notifyme popup \"message\" [--thread NAME] [--subject TITLE]
   notifyme install    set up credentials, PATH and agent skills
   notifyme config     print the config file path
 
 The message may also be piped via stdin. Email and Telegram can send files without a message.
 Without --to the notification goes to the configured default.
+--thread creates or reuses a named topic in a Telegram chat with topics enabled.
+It prefixes email subjects and desktop notification text with the thread name.
 With --ask, reply directly to the Telegram question. The reply is printed to stdout.
 --timeout sets how many seconds to wait for a reply (default: 3600, or 60 minutes).";
 
@@ -69,10 +71,14 @@ fn run() -> Result<()> {
             let msg = args.message()?;
             let files = args.attachments.iter().map(|path| AttachedFile::read(path)).collect::<Result<Vec<_>>>()?;
             if let Some(timeout) = args.question_timeout {
-                let reply = telegram::ask(&cfg, &msg, &args.to, args.subject.as_deref(), &files, timeout)?;
+                let reply = telegram::ask(
+                    &cfg, &msg, &args.to, args.subject.as_deref(), &files, timeout, args.thread.as_deref(),
+                )?;
                 println!("{reply}");
             } else {
-                send(&cfg, &args.cmd, &msg, &args.to, args.subject.as_deref(), &files)?;
+                send(
+                    &cfg, &args.cmd, &msg, &args.to, args.subject.as_deref(), &files, args.thread.as_deref(),
+                )?;
                 println!("sent");
             }
             Ok(())
@@ -90,25 +96,46 @@ fn run() -> Result<()> {
     }
 }
 
-fn send(cfg: &Config, channel: &str, msg: &str, to: &[String], subject: Option<&str>, files: &[AttachedFile]) -> Result<()> {
+fn send(
+    cfg: &Config,
+    channel: &str,
+    msg: &str,
+    to: &[String],
+    subject: Option<&str>,
+    files: &[AttachedFile],
+    thread: Option<&str>,
+) -> Result<()> {
     match channel {
-        "email" => send_email(cfg, msg, to, subject, files)?,
-        "telegram" => telegram::send(cfg, msg, to, files)?,
-        _ => return send_popup(msg, subject),
+        "email" => {
+            let fallback = || default_subject(message_or_filename(msg, files));
+            let subject = notification_text(thread, &subject.map_or_else(fallback, String::from));
+            send_email(cfg, msg, to, &subject, files)?;
+        }
+        "telegram" => telegram::send(cfg, msg, to, files, thread)?,
+        _ => return send_popup(&notification_text(thread, msg), subject),
     }
-    mirror_popup(cfg, message_or_filename(msg, files), subject);
+    mirror_popup(cfg, message_or_filename(msg, files), subject, thread);
     Ok(())
 }
 
-fn mirror_popup(cfg: &Config, msg: &str, subject: Option<&str>) {
+fn mirror_popup(cfg: &Config, msg: &str, subject: Option<&str>, thread: Option<&str>) {
     // POPUP_ALWAYS also shows every email/telegram notification on this machine (best effort).
     let enabled = cfg.get("POPUP_ALWAYS")
         .is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     if !enabled {
         return;
     }
-    if let Err(e) = send_popup(msg, subject) {
+    if let Err(e) = send_popup(&notification_text(thread, msg), subject) {
         eprintln!("notifyme: {e}");
+    }
+}
+
+// Email subjects and popup bodies share the same display format.
+fn notification_text(thread: Option<&str>, text: &str) -> String {
+    match thread {
+        Some(name) if text.is_empty() => name.to_owned(),
+        Some(name) => format!("{name}: {text}"),
+        None => text.to_owned(),
     }
 }
 
@@ -121,6 +148,7 @@ struct Args {
     subject: Option<String>,
     attachments: Vec<PathBuf>,
     question_timeout: Option<Duration>,
+    thread: Option<String>,
 }
 
 impl Args {
@@ -132,6 +160,7 @@ impl Args {
             subject: None,
             attachments: vec![],
             question_timeout: None,
+            thread: None,
         };
         let mut ask = false;
         let mut timeout = None;
@@ -145,6 +174,19 @@ impl Args {
                 "--to" | "-t" => a.to.extend(split_list(&value("--to")?)),
                 "--subject" | "-s" => a.subject = Some(value("--subject")?),
                 "--attach" => a.attachments.push(value("--attach")?.into()),
+                "--thread" => {
+                    if a.thread.is_some() {
+                        return Err("--thread can only be specified once".into());
+                    }
+                    let title = inline.or_else(|| it.next().filter(|arg| !arg.starts_with('-')))
+                        .ok_or("--thread needs a value")?;
+                    let title = title.trim();
+                    // Use Telegram's title limit and keep the label safe for email headers.
+                    if title.is_empty() || title.chars().count() > 128 || title.chars().any(char::is_control) {
+                        return Err("--thread needs a topic name of 1 to 128 characters without control characters".into());
+                    }
+                    a.thread = Some(title.into());
+                }
                 "--ask" if inline.is_some() => {
                     return Err("--ask is a flag. Pass the question as the message.".into());
                 }
@@ -163,6 +205,9 @@ impl Args {
             }
         }
         if a.cmd != "help" {
+            if a.thread.is_some() && !matches!(a.cmd.as_str(), "telegram" | "email" | "popup") {
+                return Err("--thread is only supported with telegram, email, and popup".into());
+            }
             if (ask || timeout.is_some()) && a.cmd != "telegram" {
                 return Err("--ask and --timeout are only supported with telegram".into());
             }
@@ -298,7 +343,7 @@ impl Config {
 
 // ---------- email ----------
 
-fn send_email(cfg: &Config, msg: &str, to: &[String], subject: Option<&str>, files: &[AttachedFile]) -> Result<()> {
+fn send_email(cfg: &Config, msg: &str, to: &[String], subject: &str, files: &[AttachedFile]) -> Result<()> {
     let host = cfg.need("SMTP_HOST")?;
     let port: u16 = match cfg.get("SMTP_PORT") {
         Some(p) => p.parse().map_err(|_| format!("invalid SMTP_PORT '{p}'"))?,
@@ -312,11 +357,10 @@ fn send_email(cfg: &Config, msg: &str, to: &[String], subject: Option<&str>, fil
         None => from_addr,
     };
     let recipients = if to.is_empty() { split_list(&cfg.need("EMAIL_TO")?) } else { to.to_vec() };
-    let subject = subject.map(String::from).unwrap_or_else(|| default_subject(message_or_filename(msg, files)));
 
     let mut builder = Message::builder()
         .from(from.parse::<Mailbox>().map_err(|e| format!("invalid from address '{from}': {e}"))?)
-        .subject(subject);
+        .subject(subject.to_owned());
     for r in &recipients {
         builder = builder.to(r.parse::<Mailbox>().map_err(|e| format!("invalid address '{r}': {e}"))?);
     }
@@ -460,7 +504,7 @@ fn install(cfg: &mut Config) -> Result<()> {
 
     for (cmd, ready) in [("email", email_ready(cfg)), ("telegram", tg_ready(cfg)), ("popup", true)] {
         if ready && ask_yn(&format!("Send a test {cmd}?"), true) {
-            let r = send(cfg, cmd, "notifyme is set up", &[], None, &[]);
+            let r = send(cfg, cmd, "notifyme is set up", &[], None, &[], None);
             println!("  {}", r.map(|_| "sent".to_string()).unwrap_or_else(|e| e));
         }
     }
@@ -641,5 +685,40 @@ mod args_tests {
         ] {
             assert!(matches!(parse(args), Err(error) if error.contains(reason)), "{args:?}");
         }
+    }
+
+    #[test]
+    fn parses_thread_for_each_notification_channel() {
+        for channel in ["telegram", "email", "popup"] {
+            let args = parse(&[channel, "--thread", " Task XYZ ", "Done"]).unwrap();
+            assert_eq!(args.thread.as_deref(), Some("Task XYZ"));
+            assert_eq!(args.message().unwrap(), "Done");
+        }
+        let question = parse(&["telegram", "--thread=Task XYZ", "--ask", "Ready?"]).unwrap();
+        assert_eq!(question.thread.as_deref(), Some("Task XYZ"));
+        assert_eq!(question.question_timeout, Some(DEFAULT_REPLY_TIMEOUT));
+    }
+
+    #[test]
+    fn rejects_invalid_thread_flags() {
+        let overlong = "é".repeat(129);
+        for args in [
+            &["telegram", "--thread"][..],
+            &["telegram", "--thread", "--ask", "Ready?"],
+            &["telegram", "--thread=", "Done"],
+            &["email", "--thread", "Line\nbreak", "Done"],
+            &["popup", "--thread", &overlong, "Done"],
+            &["config", "--thread", "Task XYZ"],
+            &["telegram", "--thread=One", "--thread=Two", "Done"],
+        ] {
+            assert!(matches!(parse(args), Err(error) if error.contains("--thread")), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn formats_email_subjects_and_popup_messages() {
+        assert_eq!(notification_text(Some("Task XYZ"), "Build finished"), "Task XYZ: Build finished");
+        assert_eq!(notification_text(Some("Task XYZ"), ""), "Task XYZ");
+        assert_eq!(notification_text(None, "Build finished"), "Build finished");
     }
 }

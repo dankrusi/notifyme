@@ -93,6 +93,22 @@ notifyme email "Here's the shared grocery list." --to "alex@example.com,sam@exam
 
 `--to` overrides your default destination. For email, give one address or a comma-separated list. For Telegram, give a chat ID the bot can access, not a phone number.
 
+### Keep task updates together
+
+```sh
+notifyme telegram --thread "Task XYZ" "Build started"
+notifyme telegram --thread "Task XYZ" "Build finished" --attach "build.log"
+notifyme telegram --thread "Task XYZ" --ask "Deploy this build?"
+notifyme email --thread "Task XYZ" "Build finished"
+notifyme popup --thread "Task XYZ" "Build finished"
+```
+
+For a private Telegram chat, turn on **Threaded Mode** in the BotFather Mini App under **My Bots → your bot → Bot Settings → Thread Settings**. In a Telegram supergroup, enable **Topics** and give the bot permission to manage topics.
+
+NotifyMe creates the topic the first time and reuses it for the same name, bot, and chat. It stores the topic IDs in `~/.notifyme/telegram-threads.json`. That file is local to this machine, so NotifyMe doesn't automatically find topics created manually or on another machine. Messages, questions, and attachments all go to the named topic.
+
+Email subjects and desktop notification text get a prefix such as `Task XYZ: Build finished`. If you supply `--subject` for email, NotifyMe prefixes that subject instead. The email body and popup title stay unchanged. Mirrored desktop notifications also get the prefix.
+
 ### Ask a question and wait for a reply
 
 ```sh

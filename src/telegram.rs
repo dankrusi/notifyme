@@ -6,6 +6,9 @@ use ureq::unversioned::multipart::{Form, Part};
 
 use super::{AttachedFile, Config, Result, mirror_popup, split_list};
 
+mod topics;
+use topics::{Topic, Topics};
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_POLL_SECS: u64 = 20;
 const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
@@ -16,6 +19,26 @@ struct RequestError {
 }
 
 impl RequestError {
+    fn local(message: String) -> Self {
+        Self {
+            message,
+            api_code: None,
+        }
+    }
+
+    fn topic_missing(&self) -> bool {
+        // Don't recreate closed topics or retry ambiguous network failures.
+        let description = self.message.to_ascii_lowercase();
+        self.api_code == Some(400)
+            && [
+                "message thread not found",
+                "message_thread_not_found",
+                "topic_deleted",
+            ]
+            .iter()
+            .any(|reason| description.contains(reason))
+    }
+
     fn can_send_photo_as_document(&self) -> bool {
         // Retry only explicit media rejections. On a transport error we don't
         // know whether Telegram created the message, so retrying could duplicate it.
@@ -29,6 +52,51 @@ impl RequestError {
             ]
             .iter()
             .any(|reason| self.message.contains(reason))
+    }
+}
+
+// Add topic routing consistently to JSON messages and multipart attachments.
+struct Destination<'a> {
+    chat: Value,
+    topic: Option<Topic<'a>>,
+}
+
+impl Destination<'_> {
+    fn plain(chat: Value) -> Self {
+        Self { chat, topic: None }
+    }
+
+    fn send(
+        &mut self,
+        bot: &Bot<'_>,
+        request: impl Fn(&Self) -> std::result::Result<Value, RequestError>,
+    ) -> std::result::Result<Value, RequestError> {
+        let result = request(self);
+        if result.as_ref().is_err_and(|error| error.topic_missing()) {
+            if let Some(topic) = &mut self.topic {
+                // Retry only this rejected request, not earlier chunks or attachments.
+                topic.refresh(bot).map_err(RequestError::local)?;
+                return request(self);
+            }
+        }
+        result
+    }
+
+    fn send_message(&mut self, bot: &Bot<'_>, mut body: Value) -> Result<Value> {
+        body["chat_id"] = self.chat.clone();
+        self.send(bot, |destination| {
+            let mut body = body.clone();
+            if let Some(topic) = &destination.topic {
+                body["message_thread_id"] = json!(topic.id);
+            }
+            bot.request(
+                "sendMessage",
+                REQUEST_TIMEOUT,
+                Some("application/json"),
+                body.to_string(),
+            )
+        })
+        .map_err(|error| error.message)
     }
 }
 
@@ -106,7 +174,16 @@ impl<'a> Bot<'a> {
             .map_err(|error| error.message)
     }
 
-    fn send_attachments(&self, chat: &str, files: &[AttachedFile], caption: &str) -> Result<()> {
+    fn send_attachments(
+        &self,
+        destination: &mut Destination<'_>,
+        files: &[AttachedFile],
+        caption: &str,
+    ) -> Result<()> {
+        let chat = destination
+            .chat
+            .as_str()
+            .map_or_else(|| destination.chat.to_string(), str::to_owned);
         for (index, file) in files.iter().enumerate() {
             let filename = file
                 .name
@@ -115,19 +192,22 @@ impl<'a> Bot<'a> {
                 .replace('\r', "%0D")
                 .replace('\n', "%0A");
             // Each request consumes its multipart form, so build it again on fallback.
-            let upload = |method, field| {
-                let part = Part::bytes(&file.bytes)
-                    .file_name(&filename)
-                    .mime_str(file.media_type.as_ref())
-                    .map_err(|error| RequestError {
-                        message: error.to_string(),
-                        api_code: None,
-                    })?;
-                let mut form = Form::new().text("chat_id", chat).part(field, part);
-                if index == 0 && !caption.is_empty() {
-                    form = form.text("caption", caption);
-                }
-                self.request(method, REQUEST_TIMEOUT, None, form)
+            let mut upload = |method, field| {
+                destination.send(self, |destination| {
+                    let part = Part::bytes(&file.bytes)
+                        .file_name(&filename)
+                        .mime_str(file.media_type.as_ref())
+                        .map_err(|error| RequestError::local(error.to_string()))?;
+                    let mut form = Form::new().text("chat_id", &chat).part(field, part);
+                    let thread_id = destination.topic.as_ref().map(|topic| topic.id.to_string());
+                    if let Some(thread_id) = &thread_id {
+                        form = form.text("message_thread_id", thread_id);
+                    }
+                    if index == 0 && !caption.is_empty() {
+                        form = form.text("caption", caption);
+                    }
+                    self.request(method, REQUEST_TIMEOUT, None, form)
+                })
             };
             let attachment_error = |error: RequestError| {
                 format!("cannot send attachment {}: {}", file.name, error.message)
@@ -144,7 +224,51 @@ impl<'a> Bot<'a> {
         Ok(())
     }
 
-    fn send_question(&self, chat: &str, text: &str, files: &[AttachedFile]) -> Result<Question> {
+    fn get_chat(&self, chat: &str) -> Result<Value> {
+        let target = chat
+            .parse::<i64>()
+            .map_or_else(|_| json!(chat), |id| json!(id));
+        self.json("getChat", json!({ "chat_id": target }), REQUEST_TIMEOUT)
+    }
+
+    fn open_topic<'b>(&self, chat: &Value, topics: &Topics<'b>) -> Result<Destination<'b>> {
+        let topic = topics.open(self, chat)?;
+        Ok(Destination {
+            chat: json!(topic.chat_id),
+            topic: Some(topic),
+        })
+    }
+
+    fn send_notification(
+        &self,
+        chat: &str,
+        msg: &str,
+        files: &[AttachedFile],
+        topics: Option<&Topics<'_>>,
+    ) -> Result<()> {
+        let mut destination = match topics {
+            Some(topics) => self.open_topic(&self.get_chat(chat)?, topics)?,
+            None => Destination::plain(json!(chat)),
+        };
+        let use_caption = !files.is_empty() && msg.encode_utf16().count() <= 1024;
+        // Telegram limits standalone messages to 4096 characters.
+        if !use_caption {
+            let chars: Vec<char> = msg.chars().collect();
+            for part in chars.chunks(4000) {
+                let text: String = part.iter().collect();
+                destination.send_message(self, json!({ "text": text }))?;
+            }
+        }
+        self.send_attachments(&mut destination, files, if use_caption { msg } else { "" })
+    }
+
+    fn send_question(
+        &self,
+        chat: &str,
+        text: &str,
+        files: &[AttachedFile],
+        topics: Option<&Topics<'_>>,
+    ) -> Result<Question> {
         // Check that polling is available before posting a question we couldn't answer.
         let webhook = self.json("getWebhookInfo", json!({}), REQUEST_TIMEOUT)?;
         if webhook["url"].as_str().is_some_and(|url| !url.is_empty()) {
@@ -153,10 +277,7 @@ impl<'a> Bot<'a> {
                     .into(),
             );
         }
-        let target = chat
-            .parse::<i64>()
-            .map_or_else(|_| json!(chat), |id| json!(id));
-        let chat = self.json("getChat", json!({ "chat_id": target }), REQUEST_TIMEOUT)?;
+        let chat = self.get_chat(chat)?;
         if !matches!(
             chat["type"].as_str(),
             Some("private" | "group" | "supergroup")
@@ -168,17 +289,19 @@ impl<'a> Bot<'a> {
         let chat_id = chat["id"]
             .as_i64()
             .ok_or("telegram getChat: missing chat ID")?;
+        let mut destination = match topics {
+            Some(topics) => self.open_topic(&chat, topics)?,
+            None => Destination::plain(json!(chat_id)),
+        };
 
         // Keep the question as a standalone message so every reply has a single target.
-        self.send_attachments(&chat_id.to_string(), files, "")?;
-        let sent = self.json(
-            "sendMessage",
+        self.send_attachments(&mut destination, files, "")?;
+        let sent = destination.send_message(
+            self,
             json!({
-                "chat_id": chat_id,
                 "text": text,
                 "reply_markup": { "force_reply": true },
             }),
-            REQUEST_TIMEOUT,
         )?;
         let message_id = sent["message_id"]
             .as_i64()
@@ -258,26 +381,22 @@ fn chats(cfg: &Config, to: &[String]) -> Result<Vec<String>> {
     }
 }
 
-pub(super) fn send(cfg: &Config, msg: &str, to: &[String], files: &[AttachedFile]) -> Result<()> {
+pub(super) fn send(
+    cfg: &Config,
+    msg: &str,
+    to: &[String],
+    files: &[AttachedFile],
+    thread: Option<&str>,
+) -> Result<()> {
     let token = cfg.need("TELEGRAM_BOT_API_KEY")?;
     let bot = Bot::new(&token);
-    let use_caption = !files.is_empty() && msg.encode_utf16().count() <= 1024;
-    // Telegram limits standalone messages to 4096 characters.
-    let chars: Vec<char> = if use_caption {
-        vec![]
-    } else {
-        msg.chars().collect()
-    };
-    for chat in chats(cfg, to)? {
-        for part in chars.chunks(4000) {
-            let text: String = part.iter().collect();
-            bot.json(
-                "sendMessage",
-                json!({ "chat_id": chat, "text": text }),
-                REQUEST_TIMEOUT,
-            )?;
-        }
-        bot.send_attachments(&chat, files, if use_caption { msg } else { "" })?;
+    let chats = chats(cfg, to)?;
+    let path = super::app_dir().join("telegram-threads.json");
+    let topics = thread
+        .map(|title| Topics::new(&bot, &path, title))
+        .transpose()?;
+    for chat in chats {
+        bot.send_notification(&chat, msg, files, topics.as_ref())?;
     }
     Ok(())
 }
@@ -289,6 +408,7 @@ pub(super) fn ask(
     subject: Option<&str>,
     files: &[AttachedFile],
     timeout: Duration,
+    thread: Option<&str>,
 ) -> Result<String> {
     let chats = chats(cfg, to)?;
     let [chat] = chats.as_slice() else {
@@ -301,12 +421,16 @@ pub(super) fn ask(
     }
     let token = cfg.need("TELEGRAM_BOT_API_KEY")?;
     let bot = Bot::new(&token);
-    let question = bot.send_question(chat, msg, files)?;
+    let path = super::app_dir().join("telegram-threads.json");
+    let topics = thread
+        .map(|title| Topics::new(&bot, &path, title))
+        .transpose()?;
+    let question = bot.send_question(chat, msg, files, topics.as_ref())?;
     eprintln!(
         "Waiting up to {}s for a Telegram reply...",
         timeout.as_secs()
     );
-    mirror_popup(cfg, msg, subject);
+    mirror_popup(cfg, msg, subject, thread);
     bot.wait_for_reply(question, timeout)
 }
 
